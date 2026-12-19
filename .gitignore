@@ -1,0 +1,7 @@
+# personal settings: contains your Gemini API key
+config.json
+app.log
+.venv/
+__pycache__/
+*.pyc
+*.lnk

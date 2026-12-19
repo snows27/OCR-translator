@@ -1,0 +1,33 @@
+{
+  "translator": "google",
+  "gemini_api_key": "",
+  "gemini_model": "gemini-3.5-flash-lite",
+  "gemini_fallback_models": [
+    "gemini-3.1-flash-lite"
+  ],
+  "gemini_generation_config": {
+    "temperature": 0.1,
+    "thinkingConfig": {
+      "thinkingLevel": "minimal"
+    }
+  },
+  "game_info": "",
+  "context_lines": 4,
+  "hotkey_select_subtitle": "f8",
+  "hotkey_document": "f9",
+  "hotkey_toggle_subtitle": "f10",
+  "hotkey_move_overlay": "f7",
+  "hotkey_quit": "ctrl+shift+q",
+  "subtitle_region": null,
+  "subtitle_check_per_second": 4,
+  "subtitle_stable_ms": 300,
+  "subtitle_overlay_position": "above",
+  "subtitle_overlay_custom": null,
+  "subtitle_font_size": 22,
+  "subtitle_text_color": "#FFF6C8",
+  "subtitle_speaker_color": "#7FD8FF",
+  "subtitle_show_original": false,
+  "subtitle_hide_after_seconds": 6,
+  "document_font_size": 18,
+  "ocr_scale": 2.0
+}
