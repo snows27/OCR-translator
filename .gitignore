@@ -5,3 +5,6 @@ app.log
 __pycache__/
 *.pyc
 *.lnk
+build/
+dist/
+*.spec

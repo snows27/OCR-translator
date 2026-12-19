@@ -2,7 +2,12 @@
 
 อ่านตัวอักษรบนจอด้วย Windows OCR แล้วแปลเป็นไทย ไม่ยุ่งกับไฟล์หรือหน่วยความจำของเกม
 
-## เริ่มใช้
+## ดาวน์โหลดแบบไม่ต้องมี Python
+- หน้า **Releases** → โหลด `GameTranslator-windows.zip` → แตกไฟล์ → ดับเบิลคลิก `GameTranslator.exe`
+- Windows อาจขึ้น "Windows protected your PC" (เพราะไฟล์ไม่ได้เซ็นรับรอง) → กด **More info** → **Run anyway**
+- เช็คว่าเครื่องใช้ได้: `GameTranslator.exe --selftest` แล้วดูผลใน `selftest.txt`
+
+## เริ่มใช้ (จากโค้ด)
 - ครั้งแรก: ดับเบิลคลิก `run.bat` (สร้าง `.venv` ติดตั้ง package และสร้าง `config.json` จาก `config.example.json`)
 - `config.json` มี API key จึงไม่ถูกเก็บใน git อย่า commit ไฟล์นี้
 - shortcut `Game Translator` สร้างเองได้: Target = `.venv\Scripts\pythonw.exe app.py`, Start in = โฟลเดอร์นี้
@@ -39,6 +44,9 @@
 - `subtitle_hide_after_seconds`: ซ่อนคำแปลหลังกี่วินาที (`0` = ไม่ซ่อน)
 - `subtitle_check_per_second`, `subtitle_stable_ms`: ความถี่ในการเช็คซับ / เวลารอให้ซับนิ่ง (ซับแบบพิมพ์ทีละตัว ให้เพิ่มค่านี้)
 - `ocr_scale`: ขยายภาพก่อน OCR (ตัวหนังสือเล็ก ให้เพิ่มเป็น 3)
+
+## สร้าง .exe เอง
+- ดับเบิลคลิก `build.bat` ได้ไฟล์ใน `dist\GameTranslator-windows.zip`
 
 ## Glossary (`glossary.json`)
 - ใส่ชื่อเฉพาะแบบ `"Whiterun": "ไวท์รัน"` ใช้ได้กับ Gemini เท่านั้น

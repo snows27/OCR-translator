@@ -28,7 +28,8 @@ import ocr
 from settings import SettingsDialog
 from translator import Translator
 
-BASE = Path(__file__).resolve().parent
+# packaged .exe: settings, glossary and log live next to the exe
+BASE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 
 if sys.stderr is None:  # started with pythonw (shortcut): no console, write errors to app.log
     sys.stdout = sys.stderr = open(BASE / "app.log", "a", encoding="utf-8", buffering=1)
@@ -610,7 +611,28 @@ def already_running() -> bool:
     return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
 
 
+def selftest():
+    """GameTranslator.exe --selftest : check OCR + translation without the UI, result in selftest.txt."""
+    from PIL import ImageDraw, ImageFont
+    img = Image.new("RGB", (700, 70), (20, 30, 40))
+    ImageDraw.Draw(img).text((15, 18), "Hold the line! They are coming from the east.", fill="white",
+                             font=ImageFont.truetype("arial.ttf", 26))
+    lines = []
+    try:
+        text = ocr.read_text(img)
+        lines.append(f"OCR: {text}")
+        lines.append(f"Translate ({load_cfg().get('translator')}): {Translator(load_cfg(), BASE).translate(text)}")
+        lines.append("RESULT: OK" if "line" in text.lower() else "RESULT: OCR FAILED")
+    except Exception:
+        lines.append(traceback.format_exc())
+        lines.append("RESULT: ERROR")
+    (BASE / "selftest.txt").write_text("\n".join(lines), encoding="utf-8")
+
+
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        selftest()
+        sys.exit(0)
     if already_running():
         ctypes.windll.user32.MessageBoxW(None, "Game Translator เปิดอยู่แล้ว (ดูไอคอน \"ก\" ที่มุมขวาล่าง)",
                                          "Game Translator", 0x40)
