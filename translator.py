@@ -1,4 +1,5 @@
 """English -> Thai. Engines: google (free, no key) or gemini (API key). Results are cached."""
+import difflib
 import json
 import re
 import threading
@@ -15,8 +16,54 @@ PROMPT = (
     "and keep Thai pronouns consistent with the previous lines. Keep names of characters, places and "
     "items as in the glossary when given; otherwise keep proper names in English. "
     "Keep line breaks between paragraphs. The text comes from OCR and may contain small "
-    "reading errors: fix them silently. Output only the Thai translation of the new text, nothing else."
+    "reading errors: fix them silently. "
 )
+ONLY_THAI = "Output only the Thai translation of the new text, nothing else."
+
+# hard-word mode: the player reads the English alone and only needs the words they do not know
+LEVELS = {
+    "easy": "a beginner (CEFR A2) who knows only the 1,000 most common English words",
+    "mid": "an intermediate reader (CEFR B1) who knows the 3,000 most common English words",
+    "high": "an advanced reader (CEFR B2-C1) who knows about 7,000 English words",
+}
+WORDS_PROMPT = (
+    "Return JSON. 'thai' = the Thai translation of the new text. 'words' = the words or phrases in the new "
+    "text that the reader probably does not know, hardest first, at most 6. The reader is {level}. "
+    "Include idioms, phrasal verbs and slang whose meaning is not clear from the single words, as one whole "
+    "phrase ('hold the line', not 'hold'). Never include words this reader knows, names of people or places, "
+    "or whole sentences. An empty list is normal for easy text. For each: 'word' = copied exactly from the "
+    "text, 'base' = dictionary form (fled -> flee), 'meaning' = short Thai meaning in THIS sentence "
+    "(1-5 Thai words, no explanation)."
+)
+_STR = {"type": "STRING"}
+WORDS_SCHEMA = {
+    "type": "OBJECT", "required": ["thai", "words"], "propertyOrdering": ["thai", "words"],
+    "properties": {"thai": _STR, "words": {"type": "ARRAY", "items": {
+        "type": "OBJECT", "required": ["word", "base", "meaning"],
+        "propertyOrdering": ["word", "base", "meaning"],
+        "properties": {"word": _STR, "base": _STR, "meaning": _STR}}}},
+}
+
+
+def parse_words(src: str, raw: str):
+    """Gemini JSON -> (thai, words). Drops words that are not in the text and repeated ones."""
+    data = json.loads(raw)
+    thai = data["thai"].strip()
+    if not thai:
+        raise ValueError("empty translation")
+    tokens = re.findall(r"[a-z0-9]+", src.lower())
+    words, seen = [], set()
+    for w in data.get("words", []):
+        item = {k: str(w.get(k, "")).strip() for k in ("word", "base", "meaning")}
+        item["base"] = item["base"] or item["word"]
+        parts = re.findall(r"[a-z0-9]+", item["word"].lower())
+        # close match, not exact: the model may have fixed an OCR error
+        if (not parts or not item["meaning"] or item["base"].lower() in seen
+                or not all(difflib.get_close_matches(t, tokens, 1, 0.75) for t in parts)):
+            continue
+        seen.add(item["base"].lower())
+        words.append(item)
+    return thai, words
 
 
 # scripts that never belong in an English -> Thai translation (Arabic, Cyrillic, Greek, Hebrew,
@@ -51,19 +98,32 @@ class Translator:
             return "gemini"
         return "google"
 
+    def words_mode(self) -> bool:
+        """Hard-word mode needs Gemini: Google cannot pick words or explain them in context."""
+        return self.cfg.get("subtitle_mode") == "words" and self.engine() == "gemini"
+
     def translate(self, text: str, subtitle: bool = False) -> str:
         """subtitle=True: use and remember previous lines as context."""
+        return self._translate(text, subtitle, None)
+
+    def translate_words(self, text: str):
+        """Subtitle line -> (thai, hard words). words is None when Gemini failed and Google was used."""
+        level = self.cfg.get("english_level")
+        out = self._translate(text, True, level if level in LEVELS else "mid")
+        return out if isinstance(out, tuple) else (out, None)
+
+    def _translate(self, text: str, subtitle: bool, level):
         with self.lock:
             text = text.strip()
             if not text:
                 return ""
             engine = self.engine()
-            key = (engine, text)
+            key = (engine, level, text)
             if key in self.cache:
                 self.cache.move_to_end(key)
                 out = self.cache[key]
             elif engine == "gemini":
-                out, ok = self._gemini_chain(text, list(self.history) if subtitle else [], subtitle)
+                out, ok = self._gemini_chain(text, list(self.history) if subtitle else [], subtitle, level)
                 if not ok:
                     key = None  # Google fallback: do not cache, try Gemini again next time
             else:
@@ -84,7 +144,7 @@ class Translator:
                 chain.append(m)
         return chain
 
-    def _gemini_chain(self, text: str, history: list, subtitle: bool):
+    def _gemini_chain(self, text: str, history: list, subtitle: bool, level=None):
         """Try each model in order; skip paused ones; Google if all fail."""
         now, last_err = time.time(), "ทุกรุ่นพักชั่วคราว (โควตา/คนใช้เยอะ)"
         models = self.models()
@@ -96,8 +156,12 @@ class Translator:
                 continue
             try:
                 out = self._gemini(text, history, model=m, timeout=8 if subtitle else 60,
-                                   careful=not subtitle)
-                if not looks_broken(text, out):
+                                   careful=not subtitle, level=level)
+                shown = out
+                if level:
+                    out = parse_words(text, out)
+                    shown = "\n".join([out[0]] + [w["meaning"] for w in out[1]])
+                if not looks_broken(text, shown):
                     return out, True
                 first_broken = first_broken or out  # glitch: try the next model
                 last_err = f"{m}: คำแปลมีตัวอักษรผิดปกติ"
@@ -127,10 +191,11 @@ class Translator:
         return "\n\n".join(out)
 
     def _gemini(self, text: str, history: list, key: str = None, model: str = None, timeout: int = 30,
-                careful: bool = False) -> str:
-        """careful=True (documents): let the model think a little first; fewer glitches, a bit slower."""
+                careful: bool = False, level: str = None) -> str:
+        """careful=True (documents): let the model think a little first; fewer glitches, a bit slower.
+        level: hard-word mode, returns JSON text (see parse_words)."""
         cfg = self.cfg
-        system = PROMPT
+        system = PROMPT + (WORDS_PROMPT.format(level=LEVELS[level]) if level else ONLY_THAI)
         if cfg.get("game_info", "").strip():
             system += f"\nAbout the game: {cfg['game_info'].strip()}"
         terms = {k: v for k, v in self.glossary.items() if not k.startswith("_")}
@@ -143,6 +208,8 @@ class Translator:
             user = f"Previous lines (context only, do not translate):\n{prev}\n\nNew text to translate:\n{text}"
         model = model or cfg.get("gemini_model", "gemini-2.5-flash")
         gen = dict(cfg.get("gemini_generation_config", {"temperature": 0.1}))
+        if level:
+            gen.update(responseMimeType="application/json", responseSchema=WORDS_SCHEMA)
         if careful:
             gen["thinkingConfig"] = {"thinkingLevel": "low"}
         if (model, careful) in self.no_thinking_cfg:

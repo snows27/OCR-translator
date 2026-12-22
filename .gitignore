@@ -1,5 +1,6 @@
 # personal settings: contains your Gemini API key
 config.json
+known_words.json
 app.log
 .venv/
 __pycache__/

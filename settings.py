@@ -4,7 +4,7 @@ import threading
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout,
-                             QLabel, QLineEdit, QPushButton, QRadioButton, QSpinBox, QVBoxLayout)
+                             QLabel, QLineEdit, QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QVBoxLayout)
 
 
 NONE = "(ไม่ใช้)"
@@ -16,9 +16,9 @@ class _Sig(QObject):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, cfg: dict, translator, on_save):
+    def __init__(self, cfg: dict, translator, on_save, known):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint)
-        self.cfg, self.translator, self.on_save = cfg, translator, on_save
+        self.cfg, self.translator, self.on_save, self.known = cfg, translator, on_save, known
         self.setWindowTitle("ตั้งค่า Game Translator")
         self.setFont(QFont("Leelawadee UI", 10))
         self.setMinimumWidth(520)
@@ -78,6 +78,33 @@ class SettingsDialog(QDialog):
         self.rb_gemini.toggled.connect(self.box_gemini.setEnabled)
         self.box_gemini.setEnabled(self.rb_gemini.isChecked())
 
+        # --- what to show: full translation or only hard words
+        self.mode = QComboBox()
+        self.MODES = [("full", "แปลทั้งประโยค"), ("words", "โชว์เฉพาะคำยาก (ต้องใช้ Gemini)")]
+        self.level = QComboBox()
+        self.LEVELS = [("easy", "เริ่มต้น (โชว์คำเยอะ)"), ("mid", "กลาง"), ("high", "สูง (โชว์เฉพาะคำยากมาก)")]
+        for combo, items, cur in ((self.mode, self.MODES, cfg.get("subtitle_mode", "full")),
+                                  (self.level, self.LEVELS, cfg.get("english_level", "mid"))):
+            combo.addItems([label for _, label in items])
+            combo.setCurrentIndex(max(0, combo.findText(dict(items).get(cur, ""))))
+        self.btn_known = QPushButton()
+        self.btn_known.clicked.connect(self.edit_known)
+        self._count_known()
+        full_key = (cfg.get("hotkey_show_full") or "f6").upper()
+        mod = (cfg.get("hotkey_known_modifier") or "alt").capitalize()
+        hint = QLabel(f"{full_key} = ดูคำแปลเต็มของซับล่าสุด · {mod}+1/2/3 = รู้คำนี้แล้ว ไม่ต้องโชว์อีก (กดซ้ำ = ยกเลิก)")
+        hint.setStyleSheet("color: gray")
+        hint.setWordWrap(True)
+        box_mode = QGroupBox("แปลซับแบบไหน")
+        fm = QFormLayout(box_mode)
+        fm.addRow("โหมด", self.mode)
+        fm.addRow("ระดับอังกฤษของคุณ", self.level)
+        fm.addRow("คำที่รู้แล้ว", self.btn_known)
+        fm.addRow(hint)
+        self.rb_gemini.toggled.connect(self._mode_changed)
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self._mode_changed()
+
         # --- subtitle box display
         self.pos = QComboBox()
         self.POS = [("above", "เหนือกรอบซับ"), ("below", "ใต้กรอบซับ"), ("custom", "ตำแหน่งที่ลากไว้เอง (กด F7 เพื่อลาก)")]
@@ -126,6 +153,7 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(box_engine)
         lay.addWidget(self.box_gemini)
+        lay.addWidget(box_mode)
         lay.addWidget(box_view)
         lay.addWidget(note)
         lay.addLayout(row)
@@ -133,6 +161,28 @@ class SettingsDialog(QDialog):
         self.sig = _Sig()
         self.sig.done.connect(self._tested)
         self.sig.models.connect(self._got_models)
+
+    def _mode_changed(self, *_):
+        gemini = self.rb_gemini.isChecked()
+        self.mode.setEnabled(gemini)
+        self.level.setEnabled(gemini and self.mode.currentIndex() == 1)
+
+    def _count_known(self):
+        self.btn_known.setText(f"ดู / แก้ไข ({len(self.known.words)} คำ)")
+
+    def edit_known(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("คำที่รู้แล้ว (บรรทัดละคำ ลบบรรทัด = โชว์คำนั้นอีก)")
+        dlg.resize(420, 420)
+        edit = QPlainTextEdit("\n".join(sorted(self.known.words)))
+        ok = QPushButton("บันทึก")
+        ok.clicked.connect(dlg.accept)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(edit)
+        lay.addWidget(ok)
+        if dlg.exec():
+            self.known.replace(edit.toPlainText().splitlines())
+            self._count_known()
 
     def fetch_models(self):
         key = self.key.text().strip()
@@ -212,6 +262,8 @@ class SettingsDialog(QDialog):
         self.cfg["gemini_model"] = self.model.currentText().strip() or "gemini-2.5-flash"
         b = self.backup.currentText().strip()
         self.cfg["gemini_fallback_models"] = [] if b in ("", NONE) or b == self.cfg["gemini_model"] else [b]
+        self.cfg["subtitle_mode"] = self.MODES[self.mode.currentIndex()][0]
+        self.cfg["english_level"] = self.LEVELS[self.level.currentIndex()][0]
         self.cfg["game_info"] = self.game.text().strip()
         self.cfg["context_lines"] = self.ctx.value()
         pos = self.POS[self.pos.currentIndex()][0]

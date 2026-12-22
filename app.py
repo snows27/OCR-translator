@@ -2,6 +2,8 @@
 F8  select subtitle area (then auto-translate when it changes)
 F9  document: drag an area, translate once
 F10 subtitle on/off
+F6  show the full translation of the last subtitle
+Alt+1..3  hard-word mode: "I know this word"
 Ctrl+Shift+Q quit
 """
 import ctypes
@@ -23,7 +25,9 @@ from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QImage, QPainter
 from PyQt6.QtWidgets import (QApplication, QLabel, QMenu, QSystemTrayIcon, QTextBrowser,
                              QVBoxLayout, QWidget)
 
+import hotkeys
 import ocr
+from known import KnownWords
 from settings import SettingsDialog
 from subtitle import SubtitleTracker
 from translator import Translator
@@ -38,8 +42,10 @@ THAI_FONT = "Leelawadee UI"
 # "Leon: Hold the line!" -> speaker "Leon" (max 3 words, starts with a capital letter)
 SPEAKER_EN = re.compile(r"^\s*([A-Z][\w.'\-]*(?: [\w.'\-]+){0,2})\s*[:：]\s+(\S.*)$", re.S)
 SPEAKER_ANY = re.compile(r"^\s*([^:：\n]{1,30}?)\s*[:：]\s*(\S.*)$", re.S)
+MAX_WORDS = 3  # hard words shown at once
 DEFAULT_HOTKEYS = {"hotkey_select_subtitle": "f8", "hotkey_document": "f9", "hotkey_toggle_subtitle": "f10",
-                   "hotkey_move_overlay": "f7", "hotkey_quit": "ctrl+shift+q"}
+                   "hotkey_move_overlay": "f7", "hotkey_show_full": "f6",
+                   "hotkey_quit": "ctrl+shift+q"}
 
 
 def load_cfg():
@@ -106,7 +112,10 @@ class Bridge(QObject):
     document = pyqtSignal()
     toggle = pyqtSignal()
     quit = pyqtSignal()
-    subtitle_text = pyqtSignal(str, str)   # thai, original
+    subtitle_text = pyqtSignal(str, str, object)  # thai, original, hard words (see show_text)
+    subtitle_busy = pyqtSignal(bool)       # a new line is being translated
+    show_full = pyqtSignal()
+    know_word = pyqtSignal(int)
     doc_result = pyqtSignal(str, str)      # thai, original
     status = pyqtSignal(str)
 
@@ -179,14 +188,21 @@ class SubtitleOverlay(QWidget):
     BASE_FLAGS = (Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                   | Qt.WindowType.Tool)
 
-    def __init__(self, cfg, on_saved):
+    UNAVAILABLE = "unavailable"  # hard-word mode, but Gemini failed for this line
+
+    def __init__(self, cfg, on_saved, known):
         super().__init__(None, self.BASE_FLAGS | Qt.WindowType.WindowTransparentForInput)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.cfg, self.on_saved = cfg, on_saved
         self.moving = False
         self.drag = None
-        self.last = ("", "")
+        self.known = known
+        self.last = ("", "", None)    # line on screen now
+        self.recall = ("", "", None)  # last real line; F6 works after the subtitle is gone
+        self.words = []               # hard words in the box, in Alt+1..3 order
+        self.view = ""                # what the box shows: "auto", "words", "full", "busy" or "note"
+        self.busy = self.want_full = self.warned = False
         self.label = QLabel(self)
         self.label.setWordWrap(True)
         self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -207,22 +223,99 @@ class SubtitleOverlay(QWidget):
         self.label.setFont(QFont(THAI_FONT, int(self.cfg["subtitle_font_size"])))
 
     # ---- normal display
-    def show_text(self, thai, original):
-        self.last = (thai, original)
+    def show_text(self, thai, original, words=None):
+        """words: None = full translation mode, list = hard words of this line, or UNAVAILABLE."""
+        self.last = (thai, original, words)
+        if thai:
+            self.recall = self.last
         if self.moving:
             return
-        if not thai:
-            self.hide()
+        if not thai:  # subtitle gone
+            if self.isVisible() and self.view in ("words", "full", "note"):
+                self.hide_timer.start(4000)  # leave time to read the words
+            elif self.view != "busy":
+                self.hide()
             return
-        if not self._place(self.to_html(thai, original)):
+        if self.want_full:  # F6 was pressed while this line was being translated
+            self.want_full = False
+            self._show_full()
+        elif words is None:
+            self._display(self.to_html(thai, original), "auto")
+        elif words == self.UNAVAILABLE:
+            if not self.warned:  # say it once, not on every line
+                self._display(f"ตอนนี้ Gemini ใช้ไม่ได้ เลยไม่มีคำยาก · กด {self.full_key()} = ดูคำแปลเต็มจาก Google", "note")
+            self.warned = True
+        else:
+            self.warned = False
+            new = [w for w in words if not self.known.has(w)][:MAX_WORDS]
+            if new:
+                self.words = new
+                self._display(self.words_html(), "words")
+            elif self.view != "full":  # nothing hard; do not close a full translation being read
+                self.hide()
+
+    def _display(self, text, view):
+        self.hide_timer.stop()
+        if not self._place(text):
             return
+        self.view = view
         self.show()
         self.raise_()
         secs = self.cfg.get("subtitle_hide_after_seconds", 0)
         if secs:
             self.hide_timer.start(int(secs * 1000))
 
-    def to_html(self, thai, original, extra=""):
+    def hideEvent(self, _):
+        if not self.moving:
+            self.view = ""
+
+    # ---- hard-word mode
+    def full_key(self):
+        return (self.cfg.get("hotkey_show_full") or DEFAULT_HOTKEYS["hotkey_show_full"]).upper()
+
+    def words_html(self):
+        color = self.cfg.get("subtitle_speaker_color", "#7FD8FF")
+        rows = []
+        for i, w in enumerate(self.words, 1):
+            row = (f'<span style="color:#A8A8B0">{i}.</span> <b><span style="color:{color}">{html.escape(w["word"])}'
+                   f'</span></b> = {html.escape(w["meaning"])}')
+            if self.known.has(w):
+                row = f'<span style="color:#808088">{i}. {html.escape(w["word"])} ✓ รู้แล้ว</span>'
+            rows.append(row)
+        return "<br>".join(rows)
+
+    def set_busy(self, on):
+        self.busy = on
+        if not on and self.want_full:  # translation failed
+            self.want_full = False
+            if self.view == "busy":
+                self.hide()
+
+    def toggle_full(self):
+        """F6: full translation of the newest line; press again to close."""
+        if self.moving:
+            return
+        if self.isVisible() and self.view in ("full", "busy"):
+            self.want_full = False
+            self.hide()
+        elif self.busy:
+            self.want_full = True
+            self._display("กำลังแปล...", "busy")
+        elif self.recall[0]:
+            self._show_full()
+
+    def _show_full(self):
+        thai, original, _ = self.recall
+        self._display(self.to_html(thai, original, show_original=True), "full")
+
+    def know_word(self, i):
+        """Alt+1..3: mark a word as known (press again to undo). Only while the words are visible."""
+        if self.moving or not self.isVisible() or self.view != "words" or i > len(self.words):
+            return
+        self.known.toggle(self.words[i - 1])
+        self._display(self.words_html(), "words")
+
+    def to_html(self, thai, original, extra="", show_original=False):
         """Speaker name in its own color; Thai line; optional English original."""
         esc = lambda t: html.escape(t).replace("\n", "<br>")
         name, body = None, thai
@@ -236,7 +329,7 @@ class SubtitleOverlay(QWidget):
             color = self.cfg.get("subtitle_speaker_color", "#7FD8FF")
             out += f'<span style="color:{color}; font-weight:bold">{esc(name)}:</span> '
         out += esc(body)
-        if self.cfg.get("subtitle_show_original") and original:
+        if (show_original or self.cfg.get("subtitle_show_original")) and original:
             out += f'<br><span style="color:#A8A8B0; font-size:small">{esc(original)}</span>'
         return out + extra
 
@@ -291,7 +384,7 @@ class SubtitleOverlay(QWidget):
         self.moving = True
         self._set_click_through(False)
         self.apply_style()
-        thai, orig = self.last if self.last[0] else ("Leon: ต้านไว้! พวกมันกำลังบุกมาจากทางทิศตะวันออก",
+        thai, orig = self.last[:2] if self.last[0] else ("Leon: ต้านไว้! พวกมันกำลังบุกมาจากทางทิศตะวันออก",
                                                      "Leon: Hold the line! They are coming from the east.")
         self._place(self.to_html(thai, orig, "<br><br>[ลาก = ย้าย · ลากขอบขวา = กว้าง/แคบ · ล้อเมาส์ = ขนาดตัวอักษร]"
                                              "<br>[Enter หรือ F7 = บันทึก · Esc = ยกเลิก]"))
@@ -432,8 +525,20 @@ class SubtitleWorker(threading.Thread):
                 text = tracker.feed(readings, time.time(), cfg.get("subtitle_stable_ms", 300) / 1000)
                 if text is None:
                     continue
-                thai = self.app.translator.translate(text, subtitle=True) if text else ""
-                self.app.bridge.subtitle_text.emit(thai, text)
+                if not text:
+                    self.app.bridge.subtitle_text.emit("", "", None)
+                    continue
+                self.app.bridge.subtitle_busy.emit(True)
+                try:
+                    words = None
+                    if self.app.translator.words_mode():
+                        thai, words = self.app.translator.translate_words(text)
+                        words = SubtitleOverlay.UNAVAILABLE if words is None else words
+                    else:
+                        thai = self.app.translator.translate(text, subtitle=True)
+                    self.app.bridge.subtitle_text.emit(thai, text, words)
+                finally:
+                    self.app.bridge.subtitle_busy.emit(False)
             except Exception:
                 traceback.print_exc()
                 time.sleep(1)
@@ -446,8 +551,9 @@ class App:
         self.qt.setQuitOnLastWindowClosed(False)
         self.cfg = load_cfg()
         self.translator = Translator(self.cfg, BASE)
+        self.known = KnownWords(BASE / "known_words.json")
         self.bridge = Bridge()
-        self.overlay = SubtitleOverlay(self.cfg, lambda: save_cfg(self.cfg))
+        self.overlay = SubtitleOverlay(self.cfg, lambda: save_cfg(self.cfg), self.known)
         self.docwin = DocumentWindow(self.cfg)
         self.selectors = []
         self.worker = SubtitleWorker(self)
@@ -458,6 +564,9 @@ class App:
         b.toggle.connect(self.toggle_subtitle)
         b.move_overlay.connect(self.overlay.toggle_move)
         b.quit.connect(self.quit)
+        b.subtitle_busy.connect(self.overlay.set_busy)
+        b.show_full.connect(self.overlay.toggle_full)
+        b.know_word.connect(self.overlay.know_word)
         b.subtitle_text.connect(self.overlay.show_text)
         b.doc_result.connect(self.docwin.show_result)
         b.status.connect(lambda s: self.tray.showMessage("Game Translator", s))
@@ -465,8 +574,11 @@ class App:
         self._make_tray()
         for key, sig in (("hotkey_select_subtitle", b.select_subtitle), ("hotkey_document", b.document),
                          ("hotkey_toggle_subtitle", b.toggle), ("hotkey_move_overlay", b.move_overlay),
-                         ("hotkey_quit", b.quit)):
-            keyboard.add_hotkey(self.cfg.get(key) or DEFAULT_HOTKEYS[key], sig.emit)
+                         ("hotkey_show_full", b.show_full), ("hotkey_quit", b.quit)):
+            self._bind(key, self.cfg.get(key) or DEFAULT_HOTKEYS[key], DEFAULT_HOTKEYS[key], sig.emit)
+        for i in range(1, MAX_WORDS + 1):  # scan code of the digit row (1 = 2, 2 = 3...): works with a Thai layout too
+            self._bind("hotkey_known_modifier", self.cfg.get("hotkey_known_modifier") or "alt", "alt",
+                       lambda i=i: b.know_word.emit(i), i + 1)
 
         self.worker.start()
         if self.cfg.get("subtitle_region"):
@@ -475,6 +587,13 @@ class App:
             "Game Translator พร้อมใช้", f"{self.cfg['hotkey_select_subtitle'].upper()} เลือกซับ  ·  "
             f"{self.cfg['hotkey_document'].upper()} แปลเอกสาร  ·  {self.cfg['hotkey_toggle_subtitle'].upper()} เปิด/ปิดซับ  ·  F7 ย้ายกล่องแปล  ·  "
             f"แปลด้วย {self.translator.engine()}")
+
+    def _bind(self, name, hotkey, default, fn, scan_code=None):
+        try:
+            hotkeys.bind(hotkey, fn, scan_code)
+        except ValueError:  # typo in config.json: use the default key
+            print(f"{name}: cannot use '{hotkey}', using '{default}'")
+            hotkeys.bind(default, fn, scan_code)
 
     def _make_tray(self):
         pix = QPixmap(64, 64)
@@ -494,6 +613,7 @@ class App:
         for text, fn in (("เลือกกรอบซับ (F8)", self.select_subtitle), ("แปลเอกสาร (F9)", self.document),
                          ("เปิด/ปิดซับ (F10)", self.toggle_subtitle),
                          ("ย้ายกล่องแปล / ขนาดตัวอักษร (F7)", self.overlay.toggle_move),
+                         (f"ดูคำแปลเต็มของซับล่าสุด ({self.overlay.full_key()})", self.overlay.toggle_full),
                          ("ตั้งค่า / ใส่ API key...", self.open_settings),
                          ("ออก", self.quit)):
             act = QAction(text, menu)
@@ -581,7 +701,7 @@ class App:
             save_cfg(self.cfg)
             self.overlay.apply_style()
             self.bridge.status.emit(f"บันทึกแล้ว · แปลด้วย {self.translator.engine()}")
-        self.settings_dlg = SettingsDialog(self.cfg, self.translator, saved)
+        self.settings_dlg = SettingsDialog(self.cfg, self.translator, saved, self.known)
         self.settings_dlg.show()
         self.settings_dlg.activateWindow()
 
