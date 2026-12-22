@@ -5,7 +5,6 @@ F10 subtitle on/off
 Ctrl+Shift+Q quit
 """
 import ctypes
-import difflib
 import html
 import json
 import re
@@ -26,6 +25,7 @@ from PyQt6.QtWidgets import (QApplication, QLabel, QMenu, QSystemTrayIcon, QText
 
 import ocr
 from settings import SettingsDialog
+from subtitle import SubtitleTracker
 from translator import Translator
 
 # packaged .exe: settings, glossary and log live next to the exe
@@ -413,7 +413,7 @@ class SubtitleWorker(threading.Thread):
 
     def run(self):
         sct = new_mss()
-        last_frame, last_text, changed, last_change = None, "", True, 0.0
+        tracker, last_frame, readings = SubtitleTracker(), None, []
         while True:
             cfg = self.app.cfg
             time.sleep(1 / max(cfg.get("subtitle_check_per_second", 4), 1))
@@ -422,28 +422,18 @@ class SubtitleWorker(threading.Thread):
                 continue
             if self.reset.is_set():
                 self.reset.clear()
-                last_frame, last_text, changed = None, "", True
+                tracker, last_frame = SubtitleTracker(), None
             try:
                 img = grab(sct, region)
-                small = np.asarray(img.convert("L").resize((max(img.width // 4, 1), max(img.height // 4, 1))),
-                                   dtype=np.int16)
-                now = time.time()
-                if last_frame is None or last_frame.shape != small.shape or np.abs(small - last_frame).mean() > 2.0:
-                    changed, last_change = True, now
-                last_frame = small
-                if not changed or now - last_change < cfg.get("subtitle_stable_ms", 300) / 1000:
+                frame = np.asarray(img)
+                if last_frame is None or not np.array_equal(frame, last_frame):  # same picture: no need to read again
+                    readings = ocr.read_subtitle(img, cfg.get("ocr_scale", 2.0))
+                    last_frame = frame
+                text = tracker.feed(readings, time.time(), cfg.get("subtitle_stable_ms", 300) / 1000)
+                if text is None:
                     continue
-                changed = False
-                text = ocr.read_text(img, cfg.get("ocr_scale", 2.0))
-                if len(text) < 2:
-                    if last_text:
-                        last_text = ""
-                        self.app.bridge.subtitle_text.emit("", "")
-                    continue
-                if difflib.SequenceMatcher(None, text, last_text).ratio() > 0.92:
-                    continue
-                last_text = text
-                self.app.bridge.subtitle_text.emit(self.app.translator.translate(text, subtitle=True), text)
+                thai = self.app.translator.translate(text, subtitle=True) if text else ""
+                self.app.bridge.subtitle_text.emit(thai, text)
             except Exception:
                 traceback.print_exc()
                 time.sleep(1)
@@ -622,7 +612,10 @@ def selftest():
         text = ocr.read_text(img)
         lines.append(f"OCR: {text}")
         lines.append(f"Translate ({load_cfg().get('translator')}): {Translator(load_cfg(), BASE).translate(text)}")
-        lines.append("RESULT: OK" if "line" in text.lower() else "RESULT: OCR FAILED")
+        tracker, readings = SubtitleTracker(), ocr.read_subtitle(img)
+        sub = [r for r in (tracker.feed(readings, i * 0.25) for i in range(4)) if r]
+        lines.append(f"Subtitle: {sub}")
+        lines.append("RESULT: OK" if "line" in text.lower() and len(sub) == 1 else "RESULT: OCR FAILED")
     except Exception:
         lines.append(traceback.format_exc())
         lines.append("RESULT: ERROR")
